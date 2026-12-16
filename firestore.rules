@@ -1,0 +1,84 @@
+rules_version = '2';
+
+// CIVIX Firestore security rules
+// - Roles live ONLY in /users/{uid}.role and can only be set to "admin" manually
+//   (Firebase console / Admin SDK). Clients can never create or change a role.
+// - Citizens: create reports, read/modify nothing but their own private records.
+// - /publicIssues holds a privacy-safe copy (no user id, name or description) for the public map.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null; }
+    function isAdmin() {
+      return signedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin';
+    }
+    function validText(v, max) { return v is string && v.size() > 0 && v.size() <= max; }
+
+    // ---- Users ----
+    match /users/{uid} {
+      allow read: if signedIn() && (request.auth.uid == uid || isAdmin());
+      // Self-registration is ALWAYS a citizen
+      allow create: if signedIn() && request.auth.uid == uid
+        && request.resource.data.role == 'citizen'
+        && request.resource.data.keys().hasOnly(['uid', 'name', 'email', 'role', 'createdAt'])
+        && validText(request.resource.data.name, 80);
+      // Users may change their display name only — never role/email/uid
+      allow update: if signedIn() && request.auth.uid == uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name'])
+        && validText(request.resource.data.name, 80);
+      allow delete: if false;
+    }
+
+    // ---- Private reports ----
+    match /reports/{reportId} {
+      allow read: if signedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow create: if signedIn()
+        && request.resource.data.userId == request.auth.uid
+        && request.resource.data.status == 'pending'
+        && request.resource.data.priorityOverride == null
+        && request.resource.data.reportCount == 1
+        && request.resource.data.duplicateGroupId == null
+        && validText(request.resource.data.title, 120)
+        && validText(request.resource.data.description, 2000)
+        && request.resource.data.category in ['road_damage', 'pothole', 'streetlight', 'water_leakage', 'drainage', 'garbage', 'footpath', 'other']
+        && request.resource.data.severity in ['low', 'medium', 'high', 'critical']
+        && request.resource.data.safetyImpact in ['none', 'minor', 'risk', 'danger'];
+      allow update: if isAdmin();
+      allow delete: if false;
+    }
+
+    // ---- Public, privacy-safe issue copies (map & public analytics) ----
+    match /publicIssues/{issueId} {
+      allow read: if true;
+      // Only the owner of the matching report can create the public copy, in the same batch
+      allow create: if signedIn() && getAfter(/databases/$(database)/documents/reports/$(issueId)).data.userId == request.auth.uid
+        && !('userId' in request.resource.data) && !('userName' in request.resource.data)
+        && !('description' in request.resource.data) && !('imageUrl' in request.resource.data)
+        && request.resource.data.status == 'pending';
+      allow update: if isAdmin();
+      allow delete: if false;
+    }
+
+    // ---- Status / priority / duplicate history ----
+    match /statusHistory/{id} {
+      allow read: if signedIn() && (resource.data.ownerId == request.auth.uid || isAdmin());
+      allow create: if isAdmin() || (signedIn()
+        && request.resource.data.ownerId == request.auth.uid
+        && request.resource.data.changedBy == request.auth.uid
+        && request.resource.data.status == 'pending'
+        && request.resource.data.type == 'status');
+      allow update, delete: if false;
+    }
+
+    // ---- Duplicate detection (administrators only) ----
+    match /duplicateGroups/{groupId} {
+      allow read, write: if isAdmin();
+    }
+    match /duplicateRejections/{key} {
+      allow read, write: if isAdmin();
+    }
+
+    // Everything else is denied by default
+  }
+}
